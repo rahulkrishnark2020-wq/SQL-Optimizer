@@ -1,0 +1,246 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>SQL Optimizer Agent</title>
+<style>
+:root{--bg:#faf9f6;--surface:#fff;--text:#1f1e1b;--muted:#6b6962;--line:#e2dfd8;--accent:#c4552d;--accent-text:#fff;--code:#f3f1ec;
+box-sizing:border-box;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px);font-family:system-ui,-apple-system,"Segoe UI",sans-serif}
+@media (prefers-color-scheme:dark){:root:not([data-theme="light"]){color-scheme:dark;--bg:#1b1a18;--surface:#252421;--text:#ece9e2;--muted:#9a978e;--line:#3a3834;--accent:#e07a52;--accent-text:#1b1a18;--code:#2d2c28}}
+:root[data-theme="dark"]{color-scheme:dark;--bg:#1b1a18;--surface:#252421;--text:#ece9e2;--muted:#9a978e;--line:#3a3834;--accent:#e07a52;--accent-text:#1b1a18;--code:#2d2c28}
+html{scroll-padding-top:env(safe-area-inset-top,0px)}
+body{margin:0;background:var(--bg);color:var(--text);line-height:1.5}
+main{max-width:980px;margin:0 auto;padding:24px 16px 48px}
+h1{font-size:1.5rem;margin:0 0 4px}
+.sub{color:var(--muted);margin:0 0 20px}
+.card{background:var(--surface);border:1px solid var(--line);border-radius:12px;padding:16px;margin-bottom:16px}
+label{display:block;font-size:.85rem;font-weight:600;margin:0 0 6px}
+textarea,select,input[type=text]{width:100%;box-sizing:border-box;background:var(--code);color:var(--text);border:1px solid var(--line);border-radius:8px;padding:10px;font:inherit}
+textarea{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:.85rem;min-height:260px;resize:vertical}
+.row{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:12px;margin-top:12px}
+.bar{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-top:12px}
+button{font:inherit;font-weight:600;border-radius:8px;padding:9px 16px;border:1px solid var(--line);background:var(--surface);color:var(--text);cursor:pointer}
+button.primary{background:var(--accent);color:var(--accent-text);border-color:var(--accent)}
+button:disabled{opacity:.5;cursor:not-allowed}
+.meta{color:var(--muted);font-size:.82rem}
+.progress{height:6px;background:var(--code);border-radius:3px;overflow:hidden;margin-top:12px;display:none}
+.progress div{height:100%;width:0;background:var(--accent);transition:width .3s}
+.part h3{margin:0 0 8px;font-size:.95rem;display:flex;justify-content:space-between;gap:8px;align-items:center}
+pre.out{margin:0;background:var(--code);border-radius:8px;padding:12px;white-space:pre-wrap;word-break:break-word;font-family:ui-monospace,Menlo,Consolas,monospace;font-size:.82rem;max-height:520px;overflow:auto}
+.err{color:#c0392b}
+.sec{margin-top:14px;border-left:4px solid var(--line);padding-left:12px}
+.sec.sql{border-color:var(--accent)}
+.sec.chg{border-color:#3b82a0}
+.sec.risk{border-color:#c9a227}
+.sec h4{margin:0 0 6px;font-size:.8rem;text-transform:uppercase;letter-spacing:.05em;color:var(--muted)}
+</style>
+<script src="local-shim.js"></script>
+</head>
+<body>
+<main>
+<h1>SQL Optimizer Agent</h1>
+<p class="sub">Paste or upload SQL of any size. Large inputs are split at statement boundaries and optimized part by part.</p>
+
+<div class="card">
+  <label for="sql">SQL to optimize</label>
+  <textarea id="sql" placeholder="Paste your queries, stored procedures or dbt models here…" spellcheck="false"></textarea>
+  <div class="meta" id="count" style="margin-top:6px">0 characters</div>
+  <div class="row">
+    <div><label for="dialect">Dialect</label>
+      <select id="dialect"><option>Amazon Redshift</option><option>Snowflake</option><option>BigQuery</option><option>PostgreSQL</option><option>MySQL</option><option>SQL Server</option><option>Oracle</option><option>Spark SQL</option><option>Generic ANSI SQL</option></select></div>
+    <div><label for="goal">Priority</label>
+      <select id="goal"><option>Balanced (speed, readability, cost)</option><option>Maximum performance</option><option>Readability and maintainability</option><option>Lowest compute cost</option></select></div>
+    <div><label for="chunk">Max characters per part</label>
+      <select id="chunk"><option value="30000">30,000 (safest)</option><option value="60000" selected>60,000</option><option value="120000">120,000</option></select></div>
+  </div>
+  <div style="margin-top:12px"><label for="ctx">Optional context (schema, table sizes, sort/dist keys, indexes)</label>
+    <input type="text" id="ctx" placeholder="e.g. fact_sales ~2B rows, distkey customer_id, sortkey sale_date"></div>
+  <div class="bar">
+    <input type="file" id="file" accept=".sql,.txt,.ddl,.hql" multiple hidden>
+    <button id="pick">Choose files</button>
+    <button class="primary" id="run">Optimize</button>
+    <button id="stop" disabled>Stop</button>
+    <span class="meta" id="status"></span>
+  </div>
+  <div class="progress" id="prog"><div id="bar"></div></div>
+</div>
+
+<div id="results"></div>
+<div class="bar" id="final" style="display:none">
+  <button id="copyAll">Copy all optimized SQL</button>
+  <input type="text" id="fname" placeholder="File name (e.g. sales_report)" style="width:240px" aria-label="File name">
+  <button id="dl">Download</button>
+  <span class="meta" id="dlmsg"></span>
+</div>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+let ctrl = null, parts = [];
+
+$('sql').addEventListener('input', () => { $('count').textContent = $('sql').value.length.toLocaleString() + ' characters'; });
+
+$('file').addEventListener('change', async e => {
+  let text = $('sql').value;
+  for (const f of e.target.files) {
+    const t = await f.text();
+    text += (text ? '\n\n' : '') + '-- File: ' + f.name + '\n' + t;
+  }
+  $('sql').value = text;
+  $('sql').dispatchEvent(new Event('input'));
+  e.target.value = '';
+});
+
+// Split into statements on ; while respecting quotes and comments
+function splitStatements(sql) {
+  const out = []; let cur = '', i = 0, n = sql.length;
+  while (i < n) {
+    const c = sql[i], d = sql[i + 1];
+    if (c === '-' && d === '-') { const j = sql.indexOf('\n', i); const e = j < 0 ? n : j; cur += sql.slice(i, e); i = e; continue; }
+    if (c === '/' && d === '*') { const j = sql.indexOf('*/', i + 2); const e = j < 0 ? n : j + 2; cur += sql.slice(i, e); i = e; continue; }
+    if (c === "'" || c === '"' || c === '`') {
+      let j = i + 1;
+      while (j < n) { if (sql[j] === c) { if (sql[j + 1] === c) { j += 2; continue; } break; } j++; }
+      cur += sql.slice(i, j + 1); i = j + 1; continue;
+    }
+    if (c === '$' && d === '$') { const j = sql.indexOf('$$', i + 2); const e = j < 0 ? n : j + 2; cur += sql.slice(i, e); i = e; continue; }
+    cur += c; i++;
+    if (c === ';') { out.push(cur); cur = ''; }
+  }
+  if (cur.trim()) out.push(cur);
+  return out.filter(s => s.trim());
+}
+
+function buildChunks(stmts, max) {
+  const chunks = []; let cur = [], len = 0, start = 1;
+  stmts.forEach((s, idx) => {
+    if (cur.length && len + s.length > max) { chunks.push({ text: cur.join('\n'), from: start, to: idx }); cur = []; len = 0; start = idx + 1; }
+    cur.push(s); len += s.length;
+  });
+  if (cur.length) chunks.push({ text: cur.join('\n'), from: start, to: stmts.length });
+  return chunks;
+}
+
+function prompt(chunk, i, n) {
+  return `You are an expert SQL performance engineer. Optimize the SQL below.
+Dialect: ${$('dialect').value}
+Priority: ${$('goal').value}
+${$('ctx').value.trim() ? 'Context: ' + $('ctx').value.trim() : ''}
+This is part ${i} of ${n} of a larger script (statements ${chunk.from}-${chunk.to}). Treat it independently.
+
+Rules:
+- Preserve exact results and semantics. Never invent tables or columns.
+- Look for: SELECT *, unnecessary DISTINCT, correlated subqueries, non-sargable filters, implicit casts, repeated subqueries (use CTEs), join order and join type problems, UNION vs UNION ALL, late filtering, window function misuse, missing partition/sort/dist key use, and dialect-specific improvements.
+- Keep comments and formatting tidy and consistent.
+
+Reply in exactly this format:
+## Optimized SQL
+\`\`\`sql
+<full optimized SQL for every statement in this part>
+\`\`\`
+## Changes
+<numbered list: what changed, why, expected impact>
+## Risks and checks
+<anything to verify, or "None">
+
+SQL:
+\`\`\`sql
+${chunk.text}
+\`\`\``;
+}
+
+$('pick').addEventListener('click', () => $('file').click());
+
+function sqlOf(t) { const m = /```sql\n([\s\S]*?)(```|$)/.exec(t); return m ? m[1].trim() : ''; }
+
+function renderParts(el, text) {
+  el.className = ''; el.textContent = '';
+  const defs = [['optimized', 'Optimized SQL', 'sql'], ['changes', 'Changes', 'chg'], ['risks', 'Risks and checks', 'risk']];
+  let found = false;
+  text.split(/^## /m).forEach(s => {
+    if (!s.trim()) return;
+    const nl = s.indexOf('\n');
+    const head = (nl < 0 ? s : s.slice(0, nl)).trim().toLowerCase();
+    let body = nl < 0 ? '' : s.slice(nl + 1).trim();
+    const d = defs.find(x => head.startsWith(x[0]));
+    if (!d) return;
+    found = true;
+    if (d[2] === 'sql') body = body.replace(/^```sql\n?/, '').replace(/```\s*$/, '').trim();
+    const sec = document.createElement('div'); sec.className = 'sec ' + d[2];
+    const h = document.createElement('h4'); h.textContent = d[1];
+    const pre = document.createElement('pre'); pre.className = 'out'; pre.textContent = body;
+    sec.append(h, pre); el.append(sec);
+  });
+  if (!found) { const pre = document.createElement('pre'); pre.className = 'out'; pre.textContent = text; el.append(pre); }
+}
+
+function setBusy(b) { $('run').disabled = b; $('stop').disabled = !b; }
+
+$('run').addEventListener('click', async () => {
+  const sql = $('sql').value.trim();
+  if (!sql) { $('status').textContent = 'Add some SQL first.'; return; }
+  let sample;
+  try { sample = await claude.use('sample'); } catch (e) { sample = null; }
+  if (!sample) { $('status').textContent = 'This page needs to be opened inside Claude to run the agent.'; return; }
+
+  const chunks = buildChunks(splitStatements(sql), +$('chunk').value);
+  $('results').innerHTML = ''; parts = new Array(chunks.length).fill('');
+  $('final').style.display = 'none';
+  $('prog').style.display = 'block'; $('bar').style.width = '0';
+  ctrl = new AbortController(); setBusy(true);
+
+  for (let i = 0; i < chunks.length; i++) {
+    const card = document.createElement('div'); card.className = 'card part';
+    const h = document.createElement('h3');
+    const t = document.createElement('span');
+    t.textContent = `Part ${i + 1} of ${chunks.length} · statements ${chunks[i].from}–${chunks[i].to}`;
+    const cb = document.createElement('button'); cb.textContent = 'Copy SQL'; cb.disabled = true;
+    h.append(t, cb);
+    const pre = document.createElement('div'); pre.className = 'meta'; pre.textContent = 'Thinking…';
+    card.append(h, pre); $('results').append(card);
+    $('status').textContent = `Optimizing part ${i + 1} of ${chunks.length}…`;
+    try {
+      const r = await sample(prompt(chunks[i], i + 1, chunks.length), {
+        modelTier: 'complex', cache: false, signal: ctrl.signal,
+        onText: ({ text }) => { renderParts(pre, text); }
+      });
+      parts[i] = r.text; renderParts(pre, r.text);
+      if (r.truncated) { const w = document.createElement('div'); w.className = 'meta err'; w.textContent = 'Output was truncated. Try a smaller part size.'; pre.append(w); }
+      cb.disabled = false;
+      cb.onclick = () => navigator.clipboard.writeText(sqlOf(parts[i]) || parts[i]).then(() => { cb.textContent = 'Copied'; setTimeout(() => cb.textContent = 'Copy SQL', 1200); });
+    } catch (err) {
+      pre.textContent = (err && err.code === 'not_granted') ? 'Permission was declined.' : 'Error: ' + ((err && (err.message || err.code)) || 'stopped');
+      pre.classList.add('err');
+      if (parts[i] === '' && err && err.text) parts[i] = err.text;
+      if (ctrl.signal.aborted || (err && (err.code === 'not_granted' || err.code === 'rate_limited'))) break;
+    }
+    $('bar').style.width = ((i + 1) / chunks.length * 100) + '%';
+  }
+  setBusy(false); $('status').textContent = 'Done.';
+  if (parts.some(Boolean)) $('final').style.display = 'flex';
+});
+
+$('stop').addEventListener('click', () => { if (ctrl) ctrl.abort(); });
+
+function allSql() {
+  const re = /```sql\n([\s\S]*?)```/g, out = [];
+  parts.forEach(p => { const m = re.exec(p); re.lastIndex = 0; if (m) out.push(m[1].trim()); });
+  return out.join('\n\n');
+}
+
+$('copyAll').addEventListener('click', () => {
+  navigator.clipboard.writeText(allSql()).then(() => { $('copyAll').textContent = 'Copied'; setTimeout(() => $('copyAll').textContent = 'Copy all optimized SQL', 1200); });
+});
+
+$('dl').addEventListener('click', async () => {
+  try {
+    const d = await claude.use('downloads');
+    if (!d) { $('dlmsg').textContent = 'Download is unavailable here. Use Copy instead.'; return; }
+    const base = $('fname').value.trim().replace(/[\\/:*?"<>|\x00-\x1f]/g, '').replace(/\.sql$/i, '');
+    await d.save({ filename: (base || 'optimized') + '.sql', data: allSql() || parts.join('\n\n') });
+    $('dlmsg').textContent = 'Saved.';
+  } catch (e) { $('dlmsg').textContent = (e && e.code === 'declined') ? 'Download was cancelled.' : 'Download failed: ' + ((e && (e.code || e.message)) || 'unknown error'); }
+});
+</script>
+</body>
+</html>
